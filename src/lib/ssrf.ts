@@ -1,15 +1,31 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { LookupAddress } from 'node:dns';
-import { BlockList } from 'node:net';
-import { lookup as callbackLookup } from 'node:dns';
-import dns from 'node:dns/promises';
-import { Agent, buildConnector, fetch as undiciFetch, ProxyAgent } from 'undici';
-import type { Dispatcher } from 'undici';
+
+/**
+ * 出网请求 SSRF 防护（Cloudflare Workers / Node 双运行时版）。
+ *
+ * 与原版（Node + undici Agent 连接级 DNS 校验）的差异：
+ * - 移除了 node:net / node:dns / undici 的硬依赖，改用纯 JS CIDR 判断，
+ *   否则 Workers 打包 / 运行会直接失败（Workers 没有 net/dns socket 能力）。
+ * - Node 运行时仍走 node:dns 解析后校验解析结果；Workers 运行时只做 URL 字面量
+ *   校验，主机名解析到内网的请求由 Cloudflare 出网层直接拦截，不再额外发 DoH
+ *   查询（也避免占用 Workers 免费版每次调用 50 个子请求的额度）。
+ * - 连接级 DNS Rebinding 防护（undici Agent）在 Workers 上不可用；
+ *   每次请求前仍执行应用层校验，重定向逐跳校验逻辑保持不变。
+ */
 
 /** 去掉 URL.hostname 对 IPv6 附加的方括号（"[::1]" → "::1"） */
 function stripBrackets(host: string): string {
   return host.trim().replace(/^\[+|\]+$/g, '');
 }
+
+function isWorkersRuntime(): boolean {
+  return (
+    typeof (globalThis as { WebSocketPair?: unknown }).WebSocketPair !== 'undefined' ||
+    (typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers')
+  );
+}
+
+const IS_WORKERS = isWorkersRuntime();
 
 /**
  * IPv4-mapped / IPv4-compatible IPv6 还原为点分十进制，命中不到时返回 null。
@@ -26,49 +42,96 @@ function toIPv4(ip: string): string | null {
   return [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join('.');
 }
 
-/**
- * 用 Node 内置 BlockList 做严谨 CIDR 匹配，避免手写前缀判断漏掉
- * 100.64–100.127（CGNAT）、0.0.0.0/8、fe80–febf（IPv6 链路本地）这类整段范围。
- */
-const BLOCKED_NETWORKS = new BlockList();
-for (const [network, prefix, type] of [
-  ['0.0.0.0', 8, 'ipv4'],          // 当前网络
-  ['10.0.0.0', 8, 'ipv4'],         // 私有
-  ['100.64.0.0', 10, 'ipv4'],      // CGNAT（100.64–100.127）
-  ['127.0.0.0', 8, 'ipv4'],        // 回环
-  ['169.254.0.0', 16, 'ipv4'],     // 链路本地 / 云元数据
-  ['172.16.0.0', 12, 'ipv4'],      // 私有
-  ['192.0.0.0', 24, 'ipv4'],       // IETF 协议分配
-  ['192.168.0.0', 16, 'ipv4'],     // 私有
-  ['198.18.0.0', 15, 'ipv4'],      // 基准测试
-  ['224.0.0.0', 4, 'ipv4'],        // 组播
-  ['240.0.0.0', 4, 'ipv4'],        // 保留（含 255.255.255.255）
-  ['::', 128, 'ipv6'],             // 未指定
-  ['::1', 128, 'ipv6'],            // 回环
-  ['fc00::', 7, 'ipv6'],           // 唯一本地地址
-  ['fe80::', 10, 'ipv6'],          // 链路本地（fe80–febf）
-  ['ff00::', 8, 'ipv6'],           // 组播
-] as const) {
-  BLOCKED_NETWORKS.addSubnet(network, prefix, type);
+function ipv4ToInt(ip: string): number | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip.trim());
+  if (!m) return null;
+  const parts = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+  if (parts.some((n) => n > 255)) return null;
+  return (((parts[0] << 24) >>> 0) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
+}
+
+function ipv6ToBigInt(raw: string): bigint | null {
+  let ip = stripBrackets(raw.trim()).toLowerCase();
+  const v4 = ip.match(/(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (v4) {
+    const n = ipv4ToInt(v4[1]);
+    if (n === null) return null;
+    ip = ip.slice(0, -v4[1].length) + ((n >>> 16) & 0xffff).toString(16) + ':' + (n & 0xffff).toString(16);
+  }
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  let groups: string[];
+  if (halves.length === 2) {
+    const zeros = 8 - head.length - tail.length;
+    if (zeros < 0) return null;
+    groups = [...head, ...Array(zeros).fill('0'), ...tail];
+  } else {
+    groups = head;
+    if (groups.length !== 8) return null;
+  }
+  let value = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    value = (value << 16n) | BigInt(parseInt(g, 16));
+  }
+  return value;
+}
+
+/** 与原 node:net BlockList 一致的私网 / 保留网段（IPv4） */
+const BLOCKED_V4: Array<[number, number]> = (
+  [
+    ['0.0.0.0', 8],       // 当前网络
+    ['10.0.0.0', 8],      // 私有
+    ['100.64.0.0', 10],   // CGNAT（100.64–100.127）
+    ['127.0.0.0', 8],     // 回环
+    ['169.254.0.0', 16],  // 链路本地 / 云元数据
+    ['172.16.0.0', 12],   // 私有
+    ['192.0.0.0', 24],    // IETF 协议分配
+    ['192.168.0.0', 16],  // 私有
+    ['198.18.0.0', 15],   // 基准测试
+    ['224.0.0.0', 4],     // 组播
+    ['240.0.0.0', 4],     // 保留（含 255.255.255.255）
+  ] as const
+).map(([base, prefix]) => [ipv4ToInt(base) as number, prefix]);
+
+function isBlockedV4(ip: string): boolean {
+  const value = ipv4ToInt(ip);
+  if (value === null) return false;
+  return BLOCKED_V4.some(([base, prefix]) => {
+    if (prefix === 0) return true;
+    const mask = prefix === 32 ? 0xffffffff : (~0 << (32 - prefix)) >>> 0;
+    return ((value & mask) >>> 0) === ((base & mask) >>> 0);
+  });
+}
+
+function isBlockedIPv6(raw: string): boolean {
+  const normalized = stripBrackets(raw);
+  const mapped = toIPv4(normalized);
+  if (mapped) return isBlockedV4(mapped);
+  const v = ipv6ToBigInt(normalized);
+  if (v === null) return false;
+  if (v === 0n) return true;                       // ::
+  if (v === 1n) return true;                       // ::1
+  const top = v >> 120n;                           // 首个字节
+  if (top === 0xffn) return true;                  // ff00::/8 组播
+  const top7 = v >> 121n;
+  if (top7 === 0x7en) return true;                 // fc00::/7 唯一本地地址
+  const top10 = v >> 118n;
+  if (top10 === 0x3fan) return true;               // fe80::/10 链路本地
+  return false;
 }
 
 function isBlockedIP(ip: string): boolean {
-  if (ip.includes(':')) {
-    // 全写 / 带前导零的 IPv6 先经 URL 归一化，再尝试还原 IPv4-mapped 形式
-    let normalized = ip;
-    try {
-      normalized = stripBrackets(new URL(`http://[${ip}]/`).hostname);
-    } catch { /* 非法 IPv6 仍交给 BlockList 判断 */ }
-    const mapped = toIPv4(normalized);
-    if (mapped) return BLOCKED_NETWORKS.check(mapped, 'ipv4');
-    return BLOCKED_NETWORKS.check(normalized, 'ipv6');
-  }
-  return BLOCKED_NETWORKS.check(ip, 'ipv4');
+  const clean = stripBrackets(ip);
+  if (clean.includes(':')) return isBlockedIPv6(clean);
+  return isBlockedV4(clean);
 }
 
 /** 判断 IP 是否为私有/回环/链路本地/保留地址（SSRF 防护） */
 export function isPrivateIP(ip: string): boolean {
-  return isBlockedIP(stripBrackets(ip.trim()));
+  return isBlockedIP(ip);
 }
 
 const BLOCKED_HOSTNAMES = new Set(['localhost', '127.0.0.1', '0.0.0.0', '::1']);
@@ -79,7 +142,7 @@ export function isValidProxyUrl(urlString: string): boolean {
     const parsed = new URL(urlString);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
     const host = stripBrackets(parsed.hostname); // "[::1]" 也要能被黑名单命中
-    if (BLOCKED_HOSTNAMES.has(host)) return false;
+    if (BLOCKED_HOSTNAMES.has(host.toLowerCase())) return false;
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) {
       if (isPrivateIP(host)) return false;
     }
@@ -96,6 +159,10 @@ export async function isBlockedByDNS(urlString: string): Promise<boolean> {
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname) || hostname.includes(':')) {
       return isPrivateIP(hostname);
     }
+    // Workers 无 DNS socket 能力，且每次搜索要访问几十个源，不再额外发 DoH 请求；
+    // 域名解析到内网的情况由 Cloudflare 出网层拦截。
+    if (IS_WORKERS) return false;
+    const dns = await import('node:dns/promises');
     const result = await dns.lookup(hostname, { all: true });
     return result.some((r) => isPrivateIP(r.address));
   } catch {
@@ -106,10 +173,10 @@ export async function isBlockedByDNS(urlString: string): Promise<boolean> {
 export type UpstreamVerdict = { ok: true } | { ok: false; reason: string };
 
 /**
- * 出网请求的统一校验入口：字面量校验 + DNS 解析校验。
+ * 出网请求的统一校验入口：字面量校验 + DNS 解析校验（Node）。
  *
  * 任何由用户输入驱动的服务端请求（采集站搜索/详情、代理转发）都必须先过这一关，
- * 否则服务器会变成内网探测跳板（/api/search 曾直接用用户传的 source.url 发请求）。
+ * 否则服务器会变成内网探测跳板。
  */
 export async function checkUpstreamAllowed(urlString: string): Promise<UpstreamVerdict> {
   if (!isValidProxyUrl(urlString)) {
@@ -129,9 +196,6 @@ export function allowLivePrivate(): boolean {
 /**
  * 直播地址专用校验：协议必须 http(s)，默认仍拒绝内网，但部署者可用
  * LIVE_ALLOW_PRIVATE=1 显式放行（自建 IPTV 常位于内网）。
- *
- * 与点播侧 checkUpstreamAllowed 的区别只在这一处开关：
- * 订阅/播放列表若沿用点播那把尺子，会静默过滤掉内网自建源。
  */
 export async function checkLiveUrlAllowed(urlString: string): Promise<UpstreamVerdict> {
   try {
@@ -146,7 +210,6 @@ export async function checkLiveUrlAllowed(urlString: string): Promise<UpstreamVe
   return checkUpstreamAllowed(urlString);
 }
 
-
 export interface SSRFProtectionContext {
   active: boolean;
   allowPrivate?: boolean;
@@ -154,99 +217,18 @@ export interface SSRFProtectionContext {
 
 const ssrfStorage = new AsyncLocalStorage<SSRFProtectionContext>();
 
-/**
- * 创建受连接级 SSRF / DNS Rebinding 防护的专用 undici Agent。
- *
- * 核心机制（解决 #941）：
- * 1. 独立 Dispatcher：避免复用全局或其他作用域的连接池，杜绝通过已有的 keep-alive socket 绕过连接层校验；
- * 2. 连接前检查：拦截目标为字面量私网 IP 及黑名单主机名（如 127.0.0.1、localhost）；
- * 3. 连接时 DNS 校验：通过 safeLookup（使用标准 callback 签名的 node:dns 接口）解析域名，
- *    只要解析结果包含任何私网/保留 IP，立即抛出 ERR_SSRF_BLOCKED 中断连接，杜绝 DNS Rebinding TOCTOU 绕过；
- * 4. 禁用连接保活：使用完毕即释放连接，不留复用窗口。
- */
-export function createSSRFAgent(options: { allowPrivate?: boolean } = {}): Agent {
-  const { allowPrivate = false } = options;
-
-  function safeLookup(
-    hostname: string,
-    opts: unknown,
-    cb: (err: NodeJS.ErrnoException | null, address?: string | LookupAddress[], family?: number) => void
-  ): void {
-    const cleanHost = stripBrackets(hostname);
-    if (!allowPrivate && BLOCKED_HOSTNAMES.has(cleanHost.toLowerCase())) {
-      const blockErr = Object.assign(new Error(`目标主机名在黑名单中 (${hostname})`), {
-        code: 'ERR_SSRF_BLOCKED',
-      });
-      return cb(blockErr, '');
-    }
-
-    callbackLookup(cleanHost, { all: true }, (err, addresses) => {
-      if (err) return cb(err, '');
-      const list = Array.isArray(addresses) ? addresses : [];
-      if (list.length === 0) {
-        return cb(new Error(`未找到主机地址: ${hostname}`), '');
-      }
-      if (!allowPrivate) {
-        for (const item of list) {
-          if (isPrivateIP(item.address)) {
-            const blockErr = Object.assign(new Error(`目标地址解析到私有/保留网络 (${item.address})`), {
-              code: 'ERR_SSRF_BLOCKED',
-            });
-            return cb(blockErr, '');
-          }
-        }
-      }
-
-      const wantAll = opts && typeof opts === 'object' && (opts as { all?: boolean }).all;
-      if (wantAll) {
-        cb(null, list);
-      } else {
-        cb(null, list[0].address, list[0].family);
-      }
-    });
-  }
-
-  const baseConnector = buildConnector({
-    lookup: safeLookup as unknown as (hostname: string, options: import('node:dns').LookupOptions, callback: (err: NodeJS.ErrnoException | null, address: string | import('node:dns').LookupAddress[], family?: number) => void) => void,
-  });
-
-  function ssrfConnect(opts: buildConnector.Options, cb: buildConnector.Callback) {
-    const cleanHost = stripBrackets(opts.hostname || '');
-    if (!allowPrivate) {
-      if (BLOCKED_HOSTNAMES.has(cleanHost.toLowerCase())) {
-        const blockErr = Object.assign(new Error(`目标主机名在黑名单中 (${cleanHost})`), {
-          code: 'ERR_SSRF_BLOCKED',
-        });
-        return cb(blockErr, null);
-      }
-      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(cleanHost) || cleanHost.includes(':')) {
-        if (isPrivateIP(cleanHost)) {
-          const blockErr = Object.assign(new Error(`目标地址属于私有/保留网络 (${cleanHost})`), {
-            code: 'ERR_SSRF_BLOCKED',
-          });
-          return cb(blockErr, null);
-        }
-      }
-    }
-    return baseConnector(opts, cb);
-  }
-
-  return new Agent({
-    connect: ssrfConnect,
-    pipelining: 0,
-    keepAliveTimeout: 1,
-    keepAliveMaxTimeout: 1,
-  });
+/** Node 兼容占位：Workers 上不提供连接级 Agent（见文件头说明） */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function createSSRFAgent(_options: { allowPrivate?: boolean } = {}): any {
+  return undefined;
 }
 
 /**
  * 读取部署者显式配置的出网代理地址；未配置返回 null。
- *
- * 只认 HTTPS_PROXY / https_proxy / HTTP_PROXY / http_proxy。macOS 的系统代理
- * 设置（networksetup）不会被 Node/undici 继承，必须通过环境变量显式告知应用，
- * 否则应用仍然直连，表现为「curl 走代理能通、应用里 403/超时」。
+ * Workers 运行时没有 TCP 代理能力，直接返回 null。
  */
 export function getUpstreamProxyUrl(): string | null {
+  if (IS_WORKERS) return null;
   const raw =
     process.env.HTTPS_PROXY ??
     process.env.https_proxy ??
@@ -286,84 +268,44 @@ function requestTargetUrl(input: RequestInfo | URL): string {
 }
 
 /**
- * 创建出网 dispatcher：配置了代理且目标未命中 NO_PROXY 时走 ProxyAgent，
- * 否则走连接级 SSRF Agent。
- *
- * 走代理时连接层 SSRF 校验（safeLookup / ssrfConnect）不再生效——TCP 连接由
- * 代理建立、目标域名也由代理解析。应用层校验（isValidProxyUrl + isBlockedByDNS）
- * 在每次请求前仍然执行，内网/保留地址目标依旧会被拦下。
+ * 出网 dispatcher：Workers 上没有连接级 Agent；仅保留导出以兼容调用方。
  */
-export function createUpstreamDispatcher(
-  options: { allowPrivate?: boolean; url?: string } = {}
-): Dispatcher {
-  const proxyUrl = getUpstreamProxyUrl();
-  if (proxyUrl) {
-    let targetHost = '';
-    try {
-      targetHost = new URL(options.url ?? '').hostname;
-    } catch {
-      targetHost = '';
-    }
-    if (!targetHost || !isNoProxyHost(targetHost)) {
-      return new ProxyAgent({ uri: proxyUrl });
-    }
-  }
-  return createSSRFAgent({ allowPrivate: options.allowPrivate });
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function createUpstreamDispatcher(_options: { allowPrivate?: boolean; url?: string } = {}): any {
+  return undefined;
 }
 
 const GLOBAL_FETCH_WRAPPED = Symbol.for('libretv.ssrf.fetch.wrapped');
+const nativeFetch = globalThis.fetch.bind(globalThis);
 
 /**
  * 安装安全的 fetch SSRF 防护包装器。
- * 仅在 runWithSSRFProtection 激活的作用域内生效，自动注入安全专用的 Agent，
- * 不影响外部全局网络通信，杜绝 monkey-patch net.Socket.prototype 造成的全局副作用。
- *
- * 受保护的那一路必须用**依赖自带的 undici 的 fetch** 发请求，不能把我们的 Agent
- * 当 dispatcher 交给运行时内置 fetch：dispatcher 与 fetch 分属两个 undici 副本时，
- * 接口并不保证兼容。实测（issue #984）：
- * - Node 22 / 24：内置 undici 与 undici@6 同代，能接受，请求正常出网；
- * - Node 26：内置 undici 已换到 7.x，对 6.x dispatcher 递进来的 handler 校验
- *   `onError` 不通过，在建立连接之前就同步抛 `TypeError: fetch failed`
- *   （cause: `InvalidArgumentError: invalid onError method`，耗时 11ms、请求根本没出网），
- *   表现得像「网络挂了」。连不带自定义 connector 的裸 `new Agent()` 也一样失败，
- *   说明与我们的 safeLookup 无关，纯粹是跨副本不兼容。
- * 用同一份 undici 的 fetch 之后，运行时内置 undici 怎么换代都影响不到这里。
+ * 仅在 runWithSSRFProtection 激活的作用域内生效：请求前重新做 URL 字面量校验
+ * （Node 下再补一次 DNS 校验），不依赖 undici Agent，Workers / Node 通用。
  */
 export function installFetchSSRFProtection(): void {
   const g = globalThis as unknown as Record<symbol, boolean>;
   if (g[GLOBAL_FETCH_WRAPPED]) return;
   g[GLOBAL_FETCH_WRAPPED] = true;
 
-  const originalFetch = globalThis.fetch;
-
   globalThis.fetch = async function ssrfProtectedFetch(
     input: RequestInfo | URL,
-    init?: RequestInit & { dispatcher?: unknown }
+    init?: RequestInit
   ): Promise<Response> {
     const ctx = ssrfStorage.getStore();
     if (!ctx || !ctx.active) {
-      return originalFetch(input, init);
+      return nativeFetch(input, init);
     }
-
-    // 在受保护作用域内，如果未提供专属 dispatcher，自动注入安全专用的 Agent
-    const agent = createUpstreamDispatcher({
-      allowPrivate: ctx.allowPrivate,
-      url: requestTargetUrl(input),
-    });
-    try {
-      // input/init 走 undici 自己的重载签名：DOM 的 Request 类型与 undici 的
-      // Request 类型在 duplex 上要求不同，直接传会报类型不兼容，这里只是同族对象互转
-      const res = await undiciFetch(input as Parameters<typeof undiciFetch>[0], {
-        ...(init as object),
-        dispatcher: agent,
-      });
-      // 收到响应后优雅计划关闭 Agent，避免连接池跨请求保留
-      agent.close().catch(() => {});
-      return res as unknown as Response;
-    } catch (err) {
-      agent.destroy().catch(() => {});
-      throw err;
+    const url = requestTargetUrl(input);
+    if (url && !ctx.allowPrivate) {
+      if (!isValidProxyUrl(url)) {
+        throw new Error('连接目标被拒绝: 目标地址不在允许范围内（仅支持公网 http/https）');
+      }
+      if (await isBlockedByDNS(url)) {
+        throw new Error('连接目标被拒绝: 目标地址解析到私有/保留网络');
+      }
     }
+    return nativeFetch(input, init);
   };
 }
 

@@ -1,0 +1,56 @@
+name: Deploy to Cloudflare Workers
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  deployments: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    name: Deploy to Cloudflare Workers
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      # Next 15 会带上原生 sharp（图片优化用）。本项目已关闭图片优化，
+      # 但 esbuild 仍会尝试打包 sharp 的 .node 二进制而失败；移除后 OpenNext
+      # 会把缺失的可选依赖内联为抛错占位，构建即可通过。
+      - name: Drop native sharp before bundling
+        run: rm -rf node_modules/sharp node_modules/@img
+
+      - name: Build for Cloudflare Workers
+        run: npm run build:cloudflare
+        env:
+          NODE_ENV: production
+
+      - name: Deploy to Cloudflare Workers
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Configure Worker secrets
+        run: |
+          printf '%s' "$PASSWORD" | npx wrangler secret put PASSWORD
+          printf '%s' "$PROXY_SECRET" | npx wrangler secret put PROXY_SECRET
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+          PROXY_SECRET: ${{ secrets.PROXY_SECRET }}

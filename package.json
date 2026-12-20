@@ -10,7 +10,9 @@
     "start": "next start -p 8080",
     "lint": "eslint src",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:cloudflare": "CF_BUILD=1 npx @opennextjs/cloudflare build",
+    "preview:cloudflare": "npx wrangler dev"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.59.0",
@@ -37,6 +39,8 @@
     "postcss": "^8.4.49",
     "tailwindcss": "^3.4.15",
     "typescript": "^5.7.2",
-    "vitest": "^2.1.8"
+    "vitest": "^2.1.8",
+    "@opennextjs/cloudflare": "1.15.1",
+    "wrangler": "4.60.0"
   }
 }
