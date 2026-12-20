@@ -1,29 +1,57 @@
-name: Deploy to Cloudflare Workers
+name: Auto Update & Deploy to Cloudflare Workers
 
+# 纯自动更新：
+# - 每天 UTC 03:00（北京时间 11:00）检查上游 LibreSpark/LibreTV main 是否有新提交；
+# - 有更新就自动合并并推送，再重新构建、部署到 Cloudflare Workers；
+# - 手动改动 wrangler.toml / 代码并 push 也会触发一次部署；
+# - 也可在 Actions 页面手动 Run workflow。
 on:
+  schedule:
+    - cron: '0 3 * * *'
+  push:
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: libretv-cloudflare
+  cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write
   deployments: write
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    name: Deploy to Cloudflare Workers
+    name: Sync upstream, build & deploy
     steps:
       - name: Checkout source code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Sync upstream (LibreSpark/LibreTV)
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/LibreSpark/LibreTV.git
+          git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "已是最新，无需合并上游"
+          else
+            echo "发现上游更新，尝试合并..."
+            if ! git merge --no-edit upstream/main; then
+              echo "::error::上游更新与本仓库的适配文件冲突（通常是上游新增了同名文件），请手动合并后再运行"
+              git merge --abort || true
+              exit 1
+            fi
+            git push origin HEAD:main
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
@@ -34,8 +62,15 @@ jobs:
       - name: Drop native sharp before bundling
         run: rm -rf node_modules/sharp node_modules/@img
 
+      # Workers 上没有 node:net / node:dns / undici Agent，用兼容版 SSRF 层覆盖上游实现
+      - name: Apply Workers-compatible SSRF layer
+        run: cp cloudflare/ssrf.workers.ts src/lib/ssrf.ts
+
+      - name: Install Cloudflare build tooling
+        run: npm install --no-save --no-package-lock --no-audit --no-fund @opennextjs/cloudflare@1.15.1 wrangler@4.60.0
+
       - name: Build for Cloudflare Workers
-        run: npm run build:cloudflare
+        run: npx @opennextjs/cloudflare build
         env:
           NODE_ENV: production
 
@@ -45,12 +80,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
-      - name: Configure Worker secrets
-        run: |
-          printf '%s' "$PASSWORD" | npx wrangler secret put PASSWORD
-          printf '%s' "$PROXY_SECRET" | npx wrangler secret put PROXY_SECRET
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          PASSWORD: ${{ secrets.PASSWORD }}
-          PROXY_SECRET: ${{ secrets.PROXY_SECRET }}
+      # 说明：PASSWORD / PROXY_SECRET 作为 Worker Secret 存在 Cloudflare 端，
+      # wrangler deploy 不会覆盖已存在的 Secret，因此自动更新不会改动密码。
+      # 改密码请到 Cloudflare Dashboard → Worker libretv → Settings → Variables and Secrets，
+      # 或改完后手动执行一次 npx wrangler secret put PASSWORD。

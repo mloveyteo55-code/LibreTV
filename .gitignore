@@ -12,8 +12,3 @@ vitest-results.json
 .zcode/
 .codebuddy/
 generated-images/
-
-# Cloudflare / OpenNext 构建产物
-.open-next/
-.wrangler/
-.dev.vars

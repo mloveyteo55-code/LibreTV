@@ -22,17 +22,6 @@ const nextConfig: NextConfig = {
   env: { APP_VERSION: readAppVersion() },
   // 采集站/豆瓣等上游地址在运行时由用户配置，构建期无法枚举，关闭图片优化改用 <img>
   images: { unoptimized: true },
-  // Cloudflare Workers 构建：把原生模块 sharp 替换为空实现，避免 esbuild 打包 .node 二进制
-  webpack: (config) => {
-    if (process.env.CF_BUILD === '1') {
-      config.resolve = config.resolve || {};
-      config.resolve.alias = {
-        ...(config.resolve.alias || {}),
-        sharp: path.resolve(process.cwd(), 'src/lib/cloudflare/sharp-stub.ts'),
-      };
-    }
-    return config;
-  },
 };
 
 export default nextConfig;
