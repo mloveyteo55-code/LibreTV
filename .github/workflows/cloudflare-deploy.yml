@@ -56,18 +56,19 @@ jobs:
       - name: Install dependencies
         run: npm ci --no-audit --no-fund
 
+      # 注意：必须在 npm install 之后删 sharp —— npm install 会把缺失的
+      # 可选依赖（sharp / @img）重新装回来，然后 esbuild 打包 .node 二进制失败。
+      - name: Install Cloudflare build tooling
+        run: npm install --no-save --no-package-lock --no-audit --no-fund @opennextjs/cloudflare@1.15.1 wrangler@4.60.0
+
       # Next 15 会带上原生 sharp（图片优化用）。本项目已关闭图片优化，
-      # 但 esbuild 仍会尝试打包 sharp 的 .node 二进制而失败；移除后 OpenNext
-      # 会把缺失的可选依赖内联为抛错占位，构建即可通过。
+      # 移除后 OpenNext 会把缺失的可选依赖内联为抛错占位，构建即可通过。
       - name: Drop native sharp before bundling
         run: rm -rf node_modules/sharp node_modules/@img
 
       # Workers 上没有 node:net / node:dns / undici Agent，用兼容版 SSRF 层覆盖上游实现
       - name: Apply Workers-compatible SSRF layer
         run: cp cloudflare/ssrf.workers.ts src/lib/ssrf.ts
-
-      - name: Install Cloudflare build tooling
-        run: npm install --no-save --no-package-lock --no-audit --no-fund @opennextjs/cloudflare@1.15.1 wrangler@4.60.0
 
       - name: Build for Cloudflare Workers
         run: npx @opennextjs/cloudflare build
