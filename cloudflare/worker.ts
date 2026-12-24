@@ -94,6 +94,7 @@ function wrapStreamResponse(
     ctx: any;
     body: SearchBody;
     remaining: SearchSource[];
+    followLimit: number;
     stats: StatsMap;
     colo: string;
     kv: any;
@@ -154,9 +155,10 @@ function wrapStreamResponse(
           try {
             const selfOrigin = opts.env.SELF_ORIGIN || 'https://m88play.cv';
             const minResults = clampNum(opts.env.MIN_RESULTS_FOR_FOLLOWUP, 10, 0, 100);
-            const needFollowUp = remaining.length > 0 && (firstDone?.list?.length || 0) < minResults;
+            const followBatch = remaining.slice(0, opts.followLimit);
+            const needFollowUp = followBatch.length > 0 && (firstDone?.list?.length || 0) < minResults;
             if (needFollowUp) {
-              const follow = await runFollowUp(selfOrigin, request, body, remaining);
+              const follow = await runFollowUp(selfOrigin, request, body, followBatch);
               for (const ev of follow.events) {
                 recordOutcome(stats, ev, Date.now());
                 controller.enqueue(encoder.encode(JSON.stringify(ev) + '\n'));
@@ -206,6 +208,7 @@ async function wrapJsonResponse(
     ctx: any;
     body: SearchBody;
     remaining: SearchSource[];
+    followLimit: number;
     stats: StatsMap;
     colo: string;
     kv: any;
@@ -216,9 +219,10 @@ async function wrapJsonResponse(
   let payload: any;
   try { payload = await res.json(); } catch { return withHeader(res, 'X-Ltv-Selected', selectedHeader); }
   const minResults = clampNum(env.MIN_RESULTS_FOR_FOLLOWUP, 10, 0, 100);
-  if (remaining.length > 0 && Array.isArray(payload?.list) && payload.list.length < minResults) {
+  const followBatch = remaining.slice(0, opts.followLimit);
+  if (followBatch.length > 0 && Array.isArray(payload?.list) && payload.list.length < minResults) {
     try {
-      const follow = await runFollowUp(env.SELF_ORIGIN || 'https://m88play.cv', request, body, remaining);
+      const follow = await runFollowUp(env.SELF_ORIGIN || 'https://m88play.cv', request, body, followBatch);
       for (const ev of follow.events) recordOutcome(stats, ev, Date.now());
       const merged = mergeDone({ type: 'done', list: payload.list, failures: payload.failures }, follow.done);
       payload = { list: merged.list, failures: merged.failures };
@@ -265,10 +269,10 @@ export default {
       } catch { return {}; }
     })();
 
+    const limit = clampNum(env.SEARCH_BATCH_SIZE, 38, 10, 45);
     let selected = sources;
     let remaining: SearchSource[] = [];
     if (!isInner) {
-      const limit = clampNum(env.SEARCH_BATCH_SIZE, 38, 10, 45);
       selected = rankSources(sources, stats, Date.now(), limit);
       const pickedKeys = new Set(selected.map(statKey));
       remaining = sources.filter((s) => !pickedKeys.has(statKey(s)));
@@ -285,7 +289,7 @@ export default {
       request,
       env,
       isInner,
-      ctx, body, remaining, stats, colo, kv, selectedHeader,
+      ctx, body, remaining, followLimit: limit, stats, colo, kv, selectedHeader,
     };
     if (url.searchParams.get('stream') === '1') {
       return wrapStreamResponse(res, shared);
