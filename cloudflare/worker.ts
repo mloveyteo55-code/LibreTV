@@ -12,6 +12,7 @@
  *
  * 容错：请求/响应协议不匹配时原样透传，不让上游更新把站点打挂。
  */
+// @ts-nocheck: 引用 OpenNext 构建期生成的 .open-next/worker.js，Next 类型检查阶段尚不存在
 import openNextWorker from '../.open-next/worker.js';
 import { STATS_TTL, statKey, recordOutcome, pruneStats, rankSources, mergeDone, clampNum } from './source-rank';
 import type { StatsMap, SearchSource, SearchBody, SourceEvent, DoneEvent } from './source-rank';
@@ -90,7 +91,7 @@ function wrapStreamResponse(
     request: Request;
     env: any;
     isInner: boolean;
-    ctx: ExecutionContext;
+    ctx: any;
     body: SearchBody;
     remaining: SearchSource[];
     stats: StatsMap;
@@ -202,7 +203,7 @@ async function wrapJsonResponse(
     request: Request;
     env: any;
     isInner: boolean;
-    ctx: ExecutionContext;
+    ctx: any;
     body: SearchBody;
     remaining: SearchSource[];
     stats: StatsMap;
@@ -235,7 +236,7 @@ async function wrapJsonResponse(
 }
 
 export default {
-  async fetch(request: Request, env: any, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: any, ctx: any): Promise<Response> {
     const url = new URL(request.url);
     const isSearch = request.method === 'POST' && url.pathname === '/api/search';
     const isInner = request.headers.get('X-Ltv-Batch') === '1';
