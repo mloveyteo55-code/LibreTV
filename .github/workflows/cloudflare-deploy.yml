@@ -5,6 +5,12 @@ name: Auto Update & Deploy to Cloudflare Workers
 # - 有更新就自动合并并推送，再重新构建、部署到 Cloudflare Workers；
 # - 手动改动 wrangler.toml / 代码并 push 也会触发一次部署；
 # - 也可在 Actions 页面手动 Run workflow。
+#
+# 适配文件全部位于上游不存在的新增路径，上游源码零改动：
+#   cloudflare/ssrf.workers.ts  Workers 兼容 SSRF 层（构建时覆盖 src/lib/ssrf.ts）
+#   cloudflare/worker.ts        入口包装器（评分排序、38 源硬上限、KV 统计、自动补搜）
+#   cloudflare/source-rank.ts   评分与统计纯逻辑
+#   open-next.config.ts / wrangler.toml / 本 workflow
 on:
   schedule:
     - cron: '0 3 * * *'
@@ -36,12 +42,17 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/LibreSpark/LibreTV.git
           git fetch upstream main
+          # 上游若开始提供同名文件，合并会冲突 —— 提前显式报错
+          if git ls-tree -r --name-only upstream/main | grep -E '^(wrangler\.toml|open-next\.config\.ts|cloudflare/worker\.ts|cloudflare/source-rank\.ts|cloudflare/ssrf\.workers\.ts|\.github/workflows/cloudflare-deploy\.yml)$'; then
+            echo "::error::上游新增了与本项目适配文件同名的文件，请人工检查后再合并"
+            exit 1
+          fi
           if git merge-base --is-ancestor upstream/main HEAD; then
             echo "已是最新，无需合并上游"
           else
             echo "发现上游更新，尝试合并..."
             if ! git merge --no-edit upstream/main; then
-              echo "::error::上游更新与本仓库的适配文件冲突（通常是上游新增了同名文件），请手动合并后再运行"
+              echo "::error::上游更新与本仓库的适配文件冲突，请手动合并后再运行"
               git merge --abort || true
               exit 1
             fi
@@ -66,6 +77,20 @@ jobs:
       - name: Drop native sharp before bundling
         run: rm -rf node_modules/sharp node_modules/@img
 
+      # 上游若给 ssrf.ts 新增了导出而我们的 Workers 覆盖版没有，构建虽能过但运行会报错，
+      # 因此在覆盖前核对导出集合，有问题就显式失败（线上保持上一版）。
+      - name: Verify SSRF export compatibility
+        run: |
+          extract_exports() {
+            grep -oE '^export (async )?(function|const|class|let|var) [A-Za-z0-9_]+' "$1" | awk '{print $NF}' | sort -u
+          }
+          missing=$(comm -23 <(extract_exports src/lib/ssrf.ts) <(extract_exports cloudflare/ssrf.workers.ts))
+          if [ -n "$missing" ]; then
+            echo "::error::上游 src/lib/ssrf.ts 新增了导出，Workers 覆盖版缺失：$missing"
+            exit 1
+          fi
+          echo "SSRF 导出兼容检查通过"
+
       # Workers 上没有 node:net / node:dns / undici Agent，用兼容版 SSRF 层覆盖上游实现
       - name: Apply Workers-compatible SSRF layer
         run: cp cloudflare/ssrf.workers.ts src/lib/ssrf.ts
@@ -75,11 +100,40 @@ jobs:
         env:
           NODE_ENV: production
 
+      # 打包检查：确认入口包装器能正确引用 .open-next/worker.js
+      - name: Verify Worker bundle (dry-run)
+        run: npx wrangler deploy --dry-run
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
       - name: Deploy to Cloudflare Workers
         run: npx wrangler deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      # 部署后冒烟测试：确认入口包装器生效且选源数不超过 38
+      - name: Smoke test
+        run: |
+          node -e '
+            (async () => {
+              const r = await fetch("https://m88play.cv/api/status");
+              const j = await r.json();
+              const n = j.defaultSources.length;
+              console.log("status:", r.status, "version:", j.version, "sources:", n);
+              const s = await fetch("https://m88play.cv/api/search?stream=1", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ wd: "smoke", sources: j.defaultSources }),
+              });
+              const sel = s.headers.get("x-ltv-selected");
+              console.log("search:", s.status, "X-Ltv-Selected:", sel);
+              if (!sel || !/^\d+\/\d+$/.test(sel)) throw new Error("入口包装器未生效");
+              const [picked] = sel.split("/").map(Number);
+              if (picked > 38 || picked > n) throw new Error("单次选源数超限: " + sel);
+            })().catch(e => { console.error(e); process.exit(1); });
+          '
 
       # 说明：PASSWORD / PROXY_SECRET 作为 Worker Secret 存在 Cloudflare 端，
       # wrangler deploy 不会覆盖已存在的 Secret，因此自动更新不会改动密码。

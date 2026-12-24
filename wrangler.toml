@@ -1,7 +1,7 @@
 name = "libretv"
 compatibility_date = "2025-03-01"
 compatibility_flags = ["nodejs_compat"]
-main = ".open-next/worker.js"
+main = "cloudflare/worker.ts"
 # 自定义域名（wrangler deploy 会自动绑定/保留该域名）
 routes = [{ pattern = "m88play.cv", custom_domain = true }]
 minify = true
@@ -11,11 +11,22 @@ minify = true
 directory = ".open-next/assets"
 binding = "ASSETS"
 
+# 源健康/延迟评分（按 CF 边缘节点 colo 分桶，1 读 1 写/搜索，不占外部 50 子请求）
+[[kv_namespaces]]
+binding = "SOURCE_STATS"
+id = "201deb35ec1a48318a3ce735a154677d"
+
 # 注意：[vars] 必须留在文件最后
 [vars]
 NODE_ENV = "production"
 # 免费版 Workers 单次调用 50 个子请求上限：每源只抓第 1 页（46 源 ≈ 46 次请求）
 SEARCH_MAX_PAGES = "1"
 REQUEST_TIMEOUT = "8000"
+# 外层 Worker：单次搜索最多选源数（留 12 次余量给重定向/代理，守住免费版 50 子请求）
+SEARCH_BATCH_SIZE = "38"
+# 首轮结果少于该条数且还有未搜源时，自调用补搜下一批
+MIN_RESULTS_FOR_FOLLOWUP = "10"
+# 自调用补搜用的自定义域名（CF 同 zone 无 Service Binding 的 fetch 不可用）
+SELF_ORIGIN = "https://m88play.cv"
 # 预置点播源（46 个，可用源）
 DEFAULT_SOURCES = '''[{"name":"电影天堂","url":"http://caiji.dyttzyapi.com/api.php/provide/vod"},{"name":"虎牙资源","url":"https://www.huyaapi.com/api.php/provide/vod"},{"name":"红牛资源","url":"https://www.hongniuzy2.com/api.php/provide/vod"},{"name":"光速资源","url":"https://api.guangsuapi.com/api.php/provide/vod"},{"name":"星夜资源","url":"https://xyezy.com/api.php/provide/vod"},{"name":"豪华资源","url":"https://hhzyapi.com/api.php/provide/vod"},{"name":"魔都资源","url":"https://www.mdzyapi.com/api.php/provide/vod"},{"name":"最大资源","url":"https://api.zuidapi.com/api.php/provide/vod"},{"name":"速博资源","url":"https://subocaiji.com/api.php/provide/vod"},{"name":"金鹰点播","url":"https://jinyingzy.com/api.php/provide/vod"},{"name":"iKun资源","url":"https://ikunzyapi.com/api.php/provide/vod"},{"name":"新浪资源","url":"https://api.xinlangapi.com/xinlangapi.php/provide/vod"},{"name":"如意资源","url":"https://cj.rycjapi.com/api.php/provide/vod"},{"name":"非凡影视","url":"https://api.ffzyapi.com/api.php/provide/vod"},{"name":"360资源","url":"https://360zy.com/api.php/provide/vod"},{"name":"金鹰资源","url":"https://jyzyapi.com/provide/vod"},{"name":"西瓜资源","url":"https://caiji.xgzyapi.com/api.php/provide/vod"},{"name":"速播资源","url":"https://subocj.com/api.php/provide/vod"},{"name":"芒果资源","url":"https://caiji.mgzyapi.com/api.php/provide/vod"},{"name":"魔都动漫","url":"https://caiji.moduapi.cc/api.php/provide/vod"},{"name":"1080资源","url":"https://api.1080zyku.com/inc/api_mac10.php"},{"name":"吉吉资源","url":"https://caiji.jjzyapi.com/api.php/provide/vod"},{"name":"优质资源","url":"https://api.yzzy-api.com/inc/apijson.php"},{"name":"母鸡资源","url":"https://mujiziyuan00.com/api.php/provide/vod"},{"name":"爱奇艺资源","url":"https://www.iqiyizyapi.com/api.php/provide/vod"},{"name":"番茄资源","url":"https://fqzy.me/api.php/provide/vod"},{"name":"非凡资源","url":"http://ffzy5.tv/api.php/provide/vod"},{"name":"百度云资源","url":"https://api.apibdzy.com/api.php/provide/vod"},{"name":"暴风资源","url":"https://bfzyapi.com/api.php/provide/vod"},{"name":"极速资源","url":"https://jszyapi.com/api.php/provide/vod"},{"name":"无尽资源","url":"https://api.wujinapi.com/api.php/provide/vod"},{"name":"优酷资源","url":"https://api.ukuapi.com/api.php/provide/vod"},{"name":"乐子资源","url":"https://cj.lziapi.com/api.php/provide/vod"},{"name":"魔都影视","url":"https://www.moduzy.com/api.php/provide/vod"},{"name":"非凡采集","url":"http://cj.ffzyapi.com/api.php/provide/vod"},{"name":"非凡线路1","url":"http://ffzy1.tv/api.php/provide/vod"},{"name":"暴风APP","url":"https://app.bfzyapi.com/api.php/provide/vod"},{"name":"U酷资源88","url":"https://api.ukuapi88.com/api.php/provide/vod"},{"name":"最大点播","url":"http://zuidazy.me/api.php/provide/vod"},{"name":"红牛资源3","url":"https://www.hongniuzy3.com/api.php/provide/vod"},{"name":"如意资源2","url":"https://bycj.rytvapi.com/api.php/provide/vod"},{"name":"新浪资源2","url":"https://api.xinlangapi.me/xinlangapi.php/provide/vod"},{"name":"电影天堂2","url":"https://api.dyttcj.com/api.php/provide/vod/at/json"},{"name":"量子资源","url":"https://lzzyapi.com/api.php/provide/vod"},{"name":"厂长资源","url":"https://api.changzhang.tv/api.php/provide/vod"},{"name":"大众资源","url":"https://cdn.dzzyapi.com/api.php/provide/vod"}]'''
