@@ -109,6 +109,42 @@ async function rateLimit(request: Request, env: any, scope: 'search' | 'auth' = 
   return null;
 }
 
+/** 搜索结果缓存键：按查询词 + 过滤项 + 源集合 + 响应格式区分，避免串词/串协议 */
+function searchCacheKey(body: SearchBody, stream: boolean): Request | null {
+  const cache = (globalThis as any).caches?.default;
+  if (!cache) return null;
+  const wd = String(body.wd || '').trim();
+  if (!wd) return null;
+  const srcSig = (body.sources || []).map((s) => String(s.url || s.key || '')).sort().join('|');
+  const raw = JSON.stringify([wd, Boolean(body.filterAdult), stream ? 1 : 0, srcSig]);
+  let h = 2166136261;
+  for (let i = 0; i < raw.length; i++) {
+    h ^= raw.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const hash = (h >>> 0).toString(16).padStart(8, '0') + '-' + raw.length.toString(16);
+  return new Request(`https://m88play.cv/__ltv_s/${encodeURIComponent(wd.slice(0, 40))}/${hash}`);
+}
+
+/** 写入搜索缓存（后台执行，失败不阻断搜索） */
+function writeSearchCache(cacheKey: Request | null, ctx: any, text: string, contentType: string, selected: string, ttl: number): void {
+  if (!cacheKey || !text) return;
+  try {
+    const p = (globalThis as any).caches?.default?.put(
+      cacheKey,
+      new Response(text, {
+        headers: {
+          'Content-Type': contentType,
+          'Cache-Control': `max-age=${ttl}`,
+          'X-Ltv-Selected': selected,
+          'X-Ltv-Cache': 'MISS',
+        },
+      })
+    );
+    if (p && typeof p.then === 'function') ctx.waitUntil(p.catch(() => undefined));
+  } catch { /* 缓存不可用时静默降级 */ }
+}
+
 async function getStatsSafe(kv: any, key: string): Promise<StatsMap> {
   try {
     const raw = await kv?.get(key);
@@ -332,9 +368,11 @@ function wrapStreamResponse(
     kv: any;
     selectedHeader: string;
     keyToUrl: Map<string, string>;
+    cacheKey: Request | null;
+    cacheTtl: number;
   }
 ): Response {
-  const { request, env, ctx, body, remaining, localStats, globalStats, colo, kv, selectedHeader, keyToUrl } = opts;
+  const { request, env, ctx, body, remaining, localStats, globalStats, colo, kv, selectedHeader, keyToUrl, cacheKey, cacheTtl } = opts;
   // 内层自调用不写 KV，避免只含补搜批次的统计覆盖外层累计结果
   const persistStats = opts.isInner !== true;
   const reader = res.body!.getReader();
@@ -343,6 +381,7 @@ function wrapStreamResponse(
   let buf = '';
   let firstDone: DoneEvent | null = null;
   const seenSourceEvents: SourceEvent[] = [];
+  const outLines: string[] = [];
   let finished = false;
 
   /** 返回 Promise 以便 ctx.waitUntil 真正等待 KV 写完成（fire-and-forget 会被 isolate 终止） */
@@ -373,12 +412,14 @@ function wrapStreamResponse(
             if (ev && ev.type === 'source') {
               seenSourceEvents.push(ev);
               recordBoth(localStats, globalStats, ev, Date.now(), keyToUrl);
+              outLines.push(raw);
               controller.enqueue(encoder.encode(raw));
               emitted = true;
             } else if (ev && ev.type === 'done') {
               firstDone = ev as DoneEvent;
               // 暂不发出，等补搜决策后发最终 done
             } else {
+              outLines.push(raw);
               controller.enqueue(encoder.encode(raw));
               emitted = true;
             }
@@ -396,20 +437,35 @@ function wrapStreamResponse(
               const follow = await runFollowUp(selfOrigin, request, body, followBatch);
               for (const ev of follow.events) {
                 recordBoth(localStats, globalStats, ev, Date.now(), keyToUrl);
-                controller.enqueue(encoder.encode(JSON.stringify(ev) + '\n'));
+                const line = JSON.stringify(ev) + '\n';
+                outLines.push(line);
+                controller.enqueue(encoder.encode(line));
               }
               const finalDone = mergeDone(firstDone, follow.done);
-              controller.enqueue(encoder.encode(JSON.stringify(finalDone) + '\n'));
+              const line = JSON.stringify(finalDone) + '\n';
+              outLines.push(line);
+              controller.enqueue(encoder.encode(line));
             } else if (firstDone) {
-              controller.enqueue(encoder.encode(JSON.stringify(firstDone) + '\n'));
+              const line = JSON.stringify(firstDone) + '\n';
+              outLines.push(line);
+              controller.enqueue(encoder.encode(line));
             } else {
               // 上游协议没发 done：补一个空 done，避免前端一直等
-              controller.enqueue(encoder.encode(JSON.stringify({ type: 'done', list: [], failures: [] }) + '\n'));
+              const line = JSON.stringify({ type: 'done', list: [], failures: [] }) + '\n';
+              outLines.push(line);
+              controller.enqueue(encoder.encode(line));
             }
           } catch {
             // 补搜失败时至少把首轮结果交出去
-            if (firstDone) controller.enqueue(encoder.encode(JSON.stringify(firstDone) + '\n'));
+            if (firstDone) {
+              const line = JSON.stringify(firstDone) + '\n';
+              outLines.push(line);
+              controller.enqueue(encoder.encode(line));
+            }
           } finally {
+            if (outLines.length && outLines[outLines.length - 1].includes('"type":"done"')) {
+              writeSearchCache(cacheKey, ctx, outLines.join(''), 'application/x-ndjson; charset=utf-8', selectedHeader, cacheTtl);
+            }
             ctx.waitUntil(saveStatsAll());
             controller.close();
           }
@@ -450,9 +506,11 @@ async function wrapJsonResponse(
     kv: any;
     selectedHeader: string;
     keyToUrl: Map<string, string>;
+    cacheKey: Request | null;
+    cacheTtl: number;
   }
 ): Promise<Response> {
-  const { request, env, ctx, body, remaining, localStats, globalStats, colo, kv, selectedHeader, keyToUrl } = opts;
+  const { request, env, ctx, body, remaining, localStats, globalStats, colo, kv, selectedHeader, keyToUrl, cacheKey, cacheTtl } = opts;
   let payload: any;
   try { payload = await res.json(); } catch { return withHeader(res, 'X-Ltv-Selected', selectedHeader); }
   const minResults = clampNum(env.MIN_RESULTS_FOR_FOLLOWUP, 10, 0, 100);
@@ -465,13 +523,15 @@ async function wrapJsonResponse(
       payload = { list: merged.list, failures: merged.failures };
     } catch { /* 补搜失败保留首轮结果 */ }
   }
+  const text = JSON.stringify(payload);
   if (opts.isInner !== true) {
     ctx.waitUntil(Promise.all([
       saveStats(kv, `stats:${colo}`, localStats),
       saveStats(kv, 'stats:global', globalStats),
     ]).then(() => undefined));
+    writeSearchCache(cacheKey, ctx, text, 'application/json; charset=utf-8', selectedHeader, cacheTtl);
   }
-  return new Response(JSON.stringify(payload), {
+  return new Response(text, {
     status: res.status,
     headers: { 'Content-Type': 'application/json; charset=utf-8', 'X-Ltv-Selected': selectedHeader },
   });
@@ -534,6 +594,21 @@ export default {
       return finish(await openNextWorker.fetch(rebuildRequest(request, rawBody), env, ctx), started);
     }
 
+    const isStream = url.searchParams.get('stream') === '1';
+    const cacheKey = !isInner ? searchCacheKey(body, isStream) : null;
+    const cacheTtl = clampNum(env.SEARCH_CACHE_TTL, 180, 30, 600);
+    // 命中缓存仍需校验登录，防止未登录请求绕过上游鉴权
+    if (cacheKey) {
+      try {
+        const cached = await (globalThis as any).caches?.default?.match(cacheKey);
+        if (cached && cached.ok && (await isAuthorized(request, env, ctx))) {
+          const h = new Headers(cached.headers);
+          h.set('X-Ltv-Cache', 'HIT');
+          return finish(new Response(cached.body, { status: cached.status, headers: h }), started);
+        }
+      } catch { /* 缓存异常回退实时搜索 */ }
+    }
+
     const colo = (request as any).cf?.colo || 'default';
     const kv = env.SOURCE_STATS;
     const localStats: StatsMap = isInner ? {} : await getStatsSafe(kv, `stats:${colo}`);
@@ -561,8 +636,9 @@ export default {
       env,
       isInner,
       ctx, body, remaining, followLimit: limit, localStats, globalStats, colo, kv, selectedHeader, keyToUrl,
+      cacheKey, cacheTtl,
     };
-    if (url.searchParams.get('stream') === '1') {
+    if (isStream) {
       return finish(wrapStreamResponse(res, shared), started);
     }
     return finish(await wrapJsonResponse(res, shared), started);

@@ -30,6 +30,8 @@ MIN_RESULTS_FOR_FOLLOWUP = "10"
 SEARCH_RATE_LIMIT = "60"
 # 每 IP 每分钟登录/管理端点请求上限（与搜索分桶，防暴力试密码）
 AUTH_RATE_LIMIT = "20"
+# 认证搜索结果缓存 TTL（秒，Cache API 内部调用，不占 50 子请求）
+SEARCH_CACHE_TTL = "180"
 # 自调用补搜用的自定义域名（CF 同 zone 无 Service Binding 的 fetch 不可用）
 SELF_ORIGIN = "https://m88play.cv"
 # 预置点播源（46 个，可用源）

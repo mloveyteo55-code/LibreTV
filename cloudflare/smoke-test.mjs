@@ -1,7 +1,7 @@
 /**
  * 部署后冒烟测试（本项目自有文件，上游 LibreTV 不会触及）。
  * 未配置 SMOKE_PASSWORD 时做非认证冒烟（入口层/安全头/限流/鉴权保护）；
- * 配置 SMOKE_PASSWORD 后追加真认证搜索、详情/代理链路校验，并校验 source 事件与 38 源上限。
+ * 配置 SMOKE_PASSWORD 后追加真认证搜索、结果缓存、详情/代理链路校验，并校验 source 事件与 38 源上限。
  */
 const ORIGIN = (process.env.SMOKE_ORIGIN || 'https://m88play.cv').replace(/\/+$/, '');
 const PW = process.env.SMOKE_PASSWORD || '';
@@ -87,7 +87,27 @@ async function main() {
   assert(doneEvents.length === 1, `done 事件数异常: ${doneEvents.length}`);
   console.log(`auth-search: 200 selected=${picked}/${sources.length} sourceEvents=${srcEvents.length} results=${doneEvents[0].list?.length}`);
 
-  // 5. 播放链路：搜得到 ≠ 播得了，校验详情接口在 Workers 上可用
+  // 5. 搜索结果缓存：同词复搜应命中 Cache API，且服务端耗时明显下降
+  const searchBody = JSON.stringify({ wd: '无间道', sources });
+  let cached = null;
+  for (let i = 0; i < 3; i++) {
+    cached = await fetch(`${ORIGIN}/api/search?stream=1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: searchBody,
+    });
+    if (cached.headers.get('x-ltv-cache') === 'HIT') break;
+    await cached.text();
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  assert(cached.ok, `缓存复搜失败 HTTP ${cached.status}`);
+  assert(cached.headers.get('x-ltv-cache') === 'HIT', `搜索缓存未命中: ${cached.headers.get('x-ltv-cache')}`);
+  checkSelected(cached, sources.length);
+  const dur = (r) => Number((r.headers.get('server-timing') || '').match(/dur=([\d.]+)/)?.[1] || 0);
+  console.log(`cache-hit: 200 X-Ltv-Cache=HIT timing=${dur(search)}ms -> ${dur(cached)}ms`);
+  await cached.text();
+
+  // 6. 播放链路：搜得到 ≠ 播得了，校验详情接口在 Workers 上可用
   //    取前 3 条结果逐个尝试，避免单个上游源失效导致误报；5xx 视为平台故障立即失败
   const items = (doneEvents[0].list || []).filter((it) => it && /^[\w-]+$/.test(String(it.vodId || '')));
   let detailOk = false;
