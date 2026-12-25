@@ -109,21 +109,6 @@ async function rateLimit(request: Request, env: any, scope: 'search' | 'auth' = 
   return null;
 }
 
-/** 临时诊断：输出限流缓存读数，定位线上 Cache API 是否持续写入 */
-async function rlDebug(request: Request, env: any, scope: 'search' | 'auth'): Promise<string> {
-  try {
-    const cache = (globalThis as any).caches?.default;
-    const xff = request.headers.get('X-Forwarded-For') || '';
-    const ip = request.headers.get('CF-Connecting-IP') || xff.split(',')[0]?.trim() || 'unknown';
-    const bucket = Math.floor(Date.now() / 60000);
-    const key = new Request(`https://m88play.cv/__ltv_${scope === 'auth' ? 'arl' : 'rl'}/${encodeURIComponent(ip)}/${bucket}`);
-    const prev = await cache?.match(key);
-    return `cache=${!!cache} match=${!!prev} count=${prev?.headers.get('X-Count') || '-'}`;
-  } catch (e) {
-    return `err=${String(e)}`;
-  }
-}
-
 async function getStatsSafe(kv: any, key: string): Promise<StatsMap> {
   try {
     const raw = await kv?.get(key);
@@ -186,7 +171,7 @@ function normalizeSources(input: unknown): Array<{ key?: string; name: string; u
 /** 受密码保护的源表管理：GET 查看 / POST {action: add|remove|set|reset} */
 async function handleAdminSources(request: Request, env: any, ctx: any): Promise<Response> {
   if (!(await isAuthorized(request, env, ctx))) {
-    return jsonResponse({ error: '未登录' }, 401, { 'X-Ltv-Rl-Debug': await rlDebug(request, env, 'auth') });
+    return jsonResponse({ error: '未登录' }, 401);
   }
   const active = await getActiveSources(request, env, ctx);
   if (request.method === 'GET') {
@@ -243,7 +228,7 @@ function summarizeStats(stats: StatsMap): Record<string, unknown> {
 /** 受密码保护的汇总视图 */
 async function handleStatsView(request: Request, env: any, ctx: any): Promise<Response> {
   if (!(await isAuthorized(request, env, ctx))) {
-    return jsonResponse({ error: '未登录' }, 401, { 'X-Ltv-Rl-Debug': await rlDebug(request, env, 'auth') });
+    return jsonResponse({ error: '未登录' }, 401);
   }
   const colo = (request as any).cf?.colo || 'default';
   const [local, global, active, list] = await Promise.all([
