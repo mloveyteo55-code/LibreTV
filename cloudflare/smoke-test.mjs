@@ -152,6 +152,23 @@ async function main() {
   }
   assert(detailOk, `播放详情链路不可用: ${lastDetailErr}`);
 
+  // 7. 首页推荐三路数据源诊断（上游第三方站点可能波动，仅记录不阻断部署）
+  const recPaths = [
+    '/api/douban?type=movie&tag=%E7%83%AD%E9%97%A8&pageStart=0&pageSize=25',
+    '/api/hot-list?id=douban_movie_weekly',
+    '/api/bangumi/calendar',
+  ];
+  for (const path of recPaths) {
+    try {
+      const rr = await fetch(`${ORIGIN}${path}`, { headers: { Cookie: cookie }, signal: AbortSignal.timeout(20000) });
+      const j = await rr.json().catch(() => ({}));
+      const n = Array.isArray(j.items) ? j.items.length : (Array.isArray(j.days) ? j.days.length : 0);
+      console.log(`recommend ${new URL(path, ORIGIN).pathname}: ${rr.status} items=${n}${j.error ? ` error=${String(j.error).slice(0, 160)}` : ''}`);
+    } catch (e) {
+      console.log(`recommend ${new URL(path, ORIGIN).pathname}: ERR ${e.message}`);
+    }
+  }
+
   for (const path of ['/_ltv/stats', '/_ltv/sources']) {
     const r = await fetch(`${ORIGIN}${path}`, { headers: { Cookie: cookie } });
     assert(r.ok, `${path} 认证访问失败 HTTP ${r.status}`);
