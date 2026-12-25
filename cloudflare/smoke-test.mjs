@@ -1,7 +1,7 @@
 /**
  * 部署后冒烟测试（本项目自有文件，上游 LibreTV 不会触及）。
  * 未配置 SMOKE_PASSWORD 时做非认证冒烟（入口层/安全头/限流/鉴权保护）；
- * 配置 SMOKE_PASSWORD 后追加真认证搜索，校验 source 事件与 38 源上限。
+ * 配置 SMOKE_PASSWORD 后追加真认证搜索、详情/代理链路校验，并校验 source 事件与 38 源上限。
  */
 const ORIGIN = (process.env.SMOKE_ORIGIN || 'https://m88play.cv').replace(/\/+$/, '');
 const PW = process.env.SMOKE_PASSWORD || '';
@@ -86,6 +86,43 @@ async function main() {
   assert(typeof srcEvents[0].ms === 'number' && typeof srcEvents[0].ok === 'boolean', 'source 事件缺少 ms/ok');
   assert(doneEvents.length === 1, `done 事件数异常: ${doneEvents.length}`);
   console.log(`auth-search: 200 selected=${picked}/${sources.length} sourceEvents=${srcEvents.length} results=${doneEvents[0].list?.length}`);
+
+  // 5. 播放链路：搜得到 ≠ 播得了，校验详情接口在 Workers 上可用
+  //    取前 3 条结果逐个尝试，避免单个上游源失效导致误报；5xx 视为平台故障立即失败
+  const items = (doneEvents[0].list || []).filter((it) => it && /^[\w-]+$/.test(String(it.vodId || '')));
+  let detailOk = false;
+  let lastDetailErr = '无可用搜索结果';
+  for (const item of items.slice(0, 3)) {
+    const src = sources.find((s) => s.key === item.sourceKey);
+    if (!src) continue;
+    const q = new URLSearchParams({ id: String(item.vodId), source: JSON.stringify(src) });
+    const dr = await fetch(`${ORIGIN}/api/detail?${q}`, { headers: { Cookie: cookie } });
+    checkHeaders(dr, 'detail');
+    if (dr.ok) {
+      const dj = await dr.json();
+      const ep = Array.isArray(dj.episodes) ? dj.episodes.find((u) => typeof u === 'string' && /^https?:\/\//.test(u)) : '';
+      if (ep) {
+        detailOk = true;
+        console.log(`detail: 200 source=${src.key} episodes=${dj.episodes.length}`);
+        // 播放代理仅软检查：第三方视频失效/防盗链不应触发整站回滚
+        try {
+          const pr = await fetch(`${ORIGIN}/api/proxy?url=${encodeURIComponent(ep)}`, {
+            headers: { Cookie: cookie, Range: 'bytes=0-1023' },
+            signal: AbortSignal.timeout(12000),
+          });
+          console.log(`proxy: ${pr.status} content-type=${pr.headers.get('content-type') || '-'}`);
+        } catch (e) {
+          console.log(`proxy: skipped (${e.message})`);
+        }
+        break;
+      }
+      lastDetailErr = '详情无有效播放地址';
+    } else {
+      lastDetailErr = `HTTP ${dr.status} ${(await dr.text()).slice(0, 80)}`;
+      if (dr.status >= 500) break;
+    }
+  }
+  assert(detailOk, `播放详情链路不可用: ${lastDetailErr}`);
 
   for (const path of ['/_ltv/stats', '/_ltv/sources']) {
     const r = await fetch(`${ORIGIN}${path}`, { headers: { Cookie: cookie } });

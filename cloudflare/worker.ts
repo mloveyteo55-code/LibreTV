@@ -78,16 +78,18 @@ async function isAuthorized(request: Request, env: any, ctx: any): Promise<boole
   }
 }
 
-/** Cache API 按 IP+分钟限流：不占 KV 写次数，也不占外部 50 子请求 */
-async function rateLimit(request: Request, env: any): Promise<Response | null> {
-  const limit = clampNum(env.SEARCH_RATE_LIMIT, 60, 5, 600);
+/** Cache API 按 IP+分钟限流：不占 KV 写次数，也不占外部 50 子请求；auth 与 search 分桶 */
+async function rateLimit(request: Request, env: any, scope: 'search' | 'auth' = 'search'): Promise<Response | null> {
+  const limit = scope === 'auth'
+    ? clampNum(env.AUTH_RATE_LIMIT, 20, 5, 120)
+    : clampNum(env.SEARCH_RATE_LIMIT, 60, 5, 600);
   const cache = (globalThis as any).caches?.default;
   if (!cache) return null;
   const xff = request.headers.get('X-Forwarded-For') || '';
   const ip = request.headers.get('CF-Connecting-IP') || xff.split(',')[0]?.trim() || 'unknown';
   const bucket = Math.floor(Date.now() / 60000);
   // 仅作为 Cache API 键，不会向该地址发起真实请求
-  const key = new Request(`https://m88play.cv/__ltv_rl/${encodeURIComponent(ip)}/${bucket}`);
+  const key = new Request(`https://m88play.cv/__ltv_${scope === 'auth' ? 'arl' : 'rl'}/${encodeURIComponent(ip)}/${bucket}`);
   try {
     const prev = await cache.match(key);
     const count = prev ? Number(await prev.headers.get('X-Count')) || 0 : 0;
@@ -481,6 +483,15 @@ export default {
     const url = new URL(request.url);
     const isSearch = request.method === 'POST' && url.pathname === '/api/search';
     const isInner = request.headers.get('X-Ltv-Batch') === '1';
+    const isAuthOrAdmin = url.pathname === '/api/auth'
+      || url.pathname === '/_ltv/sources'
+      || url.pathname === '/_ltv/stats';
+
+    // 限流前置：覆盖管理/登录端点，防密码暴力尝试；内部补搜请求豁免
+    if (!isInner && (isSearch || isAuthOrAdmin)) {
+      const limited = await rateLimit(request, env, isAuthOrAdmin ? 'auth' : 'search');
+      if (limited) return finish(limited, started);
+    }
 
     // 自有管理端点（受上游 cookie 鉴权保护）
     if (url.pathname === '/_ltv/sources' && ['GET', 'POST'].includes(request.method)) {
@@ -509,12 +520,6 @@ export default {
     }
 
     if (!isSearch) return finish(await openNextWorker.fetch(request, env, ctx), started);
-
-    // 每 IP 限流（防滥用烧掉日请求额度）
-    if (!isInner) {
-      const limited = await rateLimit(request, env);
-      if (limited) return finish(limited, started);
-    }
 
     // 解析 body；格式不匹配则原样透传（兼容上游协议变更）
     const rawBody = await request.text();
