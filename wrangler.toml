@@ -26,6 +26,8 @@ REQUEST_TIMEOUT = "8000"
 SEARCH_BATCH_SIZE = "38"
 # 首轮结果少于该条数且还有未搜源时，自调用补搜下一批
 MIN_RESULTS_FOR_FOLLOWUP = "10"
+# 每 IP 每分钟搜索次数上限（Cache API 计数，不占 KV 写次数）
+SEARCH_RATE_LIMIT = "60"
 # 自调用补搜用的自定义域名（CF 同 zone 无 Service Binding 的 fetch 不可用）
 SELF_ORIGIN = "https://m88play.cv"
 # 预置点播源（46 个，可用源）

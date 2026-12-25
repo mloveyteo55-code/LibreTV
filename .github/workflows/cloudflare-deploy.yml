@@ -8,8 +8,9 @@ name: Auto Update & Deploy to Cloudflare Workers
 #
 # 适配文件全部位于上游不存在的新增路径，上游源码零改动：
 #   cloudflare/ssrf.workers.ts  Workers 兼容 SSRF 层（构建时覆盖 src/lib/ssrf.ts）
-#   cloudflare/worker.ts        入口包装器（评分排序、38 源硬上限、KV 统计、自动补搜）
+#   cloudflare/worker.ts        入口包装器（评分排序/38 源上限/动态源/限流/安全头/补搜）
 #   cloudflare/source-rank.ts   评分与统计纯逻辑
+#   cloudflare/smoke-test.mjs   部署后冒烟测试
 #   open-next.config.ts / wrangler.toml / 本 workflow
 on:
   schedule:
@@ -43,7 +44,7 @@ jobs:
           git remote add upstream https://github.com/LibreSpark/LibreTV.git
           git fetch upstream main
           # 上游若开始提供同名文件，合并会冲突 —— 提前显式报错
-          if git ls-tree -r --name-only upstream/main | grep -E '^(wrangler\.toml|open-next\.config\.ts|cloudflare/worker\.ts|cloudflare/source-rank\.ts|cloudflare/ssrf\.workers\.ts|\.github/workflows/cloudflare-deploy\.yml)$'; then
+          if git ls-tree -r --name-only upstream/main | grep -E '^(wrangler\.toml|open-next\.config\.ts|cloudflare/|\.github/workflows/cloudflare-deploy\.yml)'; then
             echo "::error::上游新增了与本项目适配文件同名的文件，请人工检查后再合并"
             exit 1
           fi
@@ -107,33 +108,42 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
+      # 记录当前线上版本，冒烟失败时自动回滚到这里
+      - name: Record previous deployment
+        id: prev
+        run: |
+          ID=$(curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/libretv/deployments" \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);const d=j.result?.deployments?.[0];console.log(d?.versions?.[0]?.version_id||"")})')
+          echo "version_id=$ID" >> "$GITHUB_OUTPUT"
+          echo "上一版 Version ID: $ID"
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
       - name: Deploy to Cloudflare Workers
         run: npx wrangler deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
-      # 部署后冒烟测试：确认入口包装器生效且选源数不超过 38
+      # 部署后冒烟：基础检查 +（配置 SMOKE_PASSWORD 时）真认证搜索
       - name: Smoke test
+        id: smoke
+        run: node cloudflare/smoke-test.mjs
+        env:
+          SMOKE_ORIGIN: https://m88play.cv
+          SMOKE_PASSWORD: ${{ secrets.SMOKE_PASSWORD }}
+          EXPECT_BATCH_SIZE: '38'
+
+      # 冒烟失败自动回滚到上一版，避免上游更新把线上打挂
+      - name: Auto rollback on smoke failure
+        if: steps.smoke.outcome == 'failure' && steps.prev.outputs.version_id != ''
         run: |
-          node -e '
-            (async () => {
-              const r = await fetch("https://m88play.cv/api/status");
-              const j = await r.json();
-              const n = j.defaultSources.length;
-              console.log("status:", r.status, "version:", j.version, "sources:", n);
-              const s = await fetch("https://m88play.cv/api/search?stream=1", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ wd: "smoke", sources: j.defaultSources }),
-              });
-              const sel = s.headers.get("x-ltv-selected");
-              console.log("search:", s.status, "X-Ltv-Selected:", sel);
-              if (!sel || !/^\d+\/\d+$/.test(sel)) throw new Error("入口包装器未生效");
-              const [picked] = sel.split("/").map(Number);
-              if (picked > 38 || picked > n) throw new Error("单次选源数超限: " + sel);
-            })().catch(e => { console.error(e); process.exit(1); });
-          '
+          npx wrangler rollback "${{ steps.prev.outputs.version_id }}" --message "auto rollback: smoke test failed"
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
       # 说明：PASSWORD / PROXY_SECRET 作为 Worker Secret 存在 Cloudflare 端，
       # wrangler deploy 不会覆盖已存在的 Secret，因此自动更新不会改动密码。
