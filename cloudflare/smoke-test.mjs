@@ -106,6 +106,14 @@ async function main() {
   const dur = (r) => Number((r.headers.get('server-timing') || '').match(/dur=([\d.]+)/)?.[1] || 0);
   console.log(`cache-hit: 200 X-Ltv-Cache=HIT timing=${dur(search)}ms -> ${dur(cached)}ms`);
   await cached.text();
+  // 缓存不得让未登录请求绕过上游鉴权
+  const unauthCached = await fetch(`${ORIGIN}/api/search?stream=1`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: searchBody,
+  });
+  assert(unauthCached.status === 401, `缓存绕过鉴权: ${unauthCached.status}`);
+  assert(unauthCached.headers.get('x-ltv-cache') !== 'HIT', '未登录请求命中缓存');
 
   // 6. 播放链路：搜得到 ≠ 播得了，校验详情接口在 Workers 上可用
   //    取前 3 条结果逐个尝试，避免单个上游源失效导致误报；5xx 视为平台故障立即失败
