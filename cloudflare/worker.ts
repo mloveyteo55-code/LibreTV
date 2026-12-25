@@ -112,11 +112,14 @@ function wrapStreamResponse(
   const seenSourceEvents: SourceEvent[] = [];
   let finished = false;
 
-  const saveStats = () => {
-    if (!persistStats) return;
+  /** 返回 Promise 以便 ctx.waitUntil 真正等待 KV 写完成（fire-and-forget 会被 isolate 终止） */
+  const saveStats = (): Promise<void> => {
+    if (!persistStats) return Promise.resolve();
     try {
-      Promise.resolve(kv?.put(`stats:${colo}`, JSON.stringify(pruneStats(stats)), { expirationTtl: STATS_TTL })).catch(() => {});
-    } catch { /* KV 失败不影响搜索 */ }
+      return Promise.resolve(kv?.put(`stats:${colo}`, JSON.stringify(pruneStats(stats)), { expirationTtl: STATS_TTL }))
+        .then(() => undefined)
+        .catch(() => undefined);
+    } catch { return Promise.resolve(); }
   };
 
   const stream = new ReadableStream<Uint8Array>({
@@ -175,7 +178,7 @@ function wrapStreamResponse(
             // 补搜失败时至少把首轮结果交出去
             if (firstDone) controller.enqueue(encoder.encode(JSON.stringify(firstDone) + '\n'));
           } finally {
-            ctx.waitUntil(Promise.resolve(saveStats()));
+            ctx.waitUntil(saveStats());
             controller.close();
           }
           return;
@@ -185,7 +188,7 @@ function wrapStreamResponse(
     cancel() {
       finished = true;
       reader.cancel().catch(() => {});
-      ctx.waitUntil(Promise.resolve(saveStats()));
+      ctx.waitUntil(saveStats());
     },
   });
 
@@ -229,9 +232,11 @@ async function wrapJsonResponse(
     } catch { /* 补搜失败保留首轮结果 */ }
   }
   if (opts.isInner !== true) {
-    try {
-      Promise.resolve(kv?.put(`stats:${colo}`, JSON.stringify(pruneStats(stats)), { expirationTtl: STATS_TTL })).catch(() => {});
-    } catch { /* ignore */ }
+    ctx.waitUntil(
+      Promise.resolve(kv?.put(`stats:${colo}`, JSON.stringify(pruneStats(stats)), { expirationTtl: STATS_TTL }))
+        .then(() => undefined)
+        .catch(() => undefined)
+    );
   }
   return new Response(JSON.stringify(payload), {
     status: res.status,
